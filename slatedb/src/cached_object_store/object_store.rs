@@ -1644,14 +1644,17 @@ mod tests {
         );
     }
 
-    /// Concurrent ranged reads over uncached parts never hold more evictor
-    /// queue slots than one part each plus the process-wide fan-out, which
-    /// is half the queue: no part write is skipped for a full queue, and the
-    /// evictor counts every part on disk.
+    /// Concurrent ranged reads over uncached parts hold no more part writes
+    /// than one each plus the process-wide fan-out, which is half the queue,
+    /// and each part fetch takes one evictor queue slot: with every write held
+    /// and an evictor that drains nothing, the queue keeps free slots. Once the
+    /// writes run, an evictor that lags behind a burst of finished writes can
+    /// still fill the queue and skip a write, so the test asserts only that the
+    /// reads are right and the evictor counts what is on disk.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_ranged_reads_never_fill_the_evictor_queue() {
+    async fn concurrent_ranged_reads_hold_at_most_their_fan_out_of_evictor_slots() {
         use crate::cached_object_store::storage_fs::tests::{
-            files_on_disk, wait_for_usage, ReleaseOnDrop, WriteHook,
+            evictor_free_slots, files_on_disk, wait_for_usage, ReleaseOnDrop, WriteHook,
         };
         use crate::cached_object_store::storage_fs::EVICTOR_QUEUE_CAPACITY;
         const READS: usize = 8;
@@ -1722,6 +1725,9 @@ mod tests {
                 .unwrap();
         }
         hook.wait(|_, finished| finished == READS).await;
+        // The evictor has counted every write so far: the queue is empty but
+        // for access events.
+        wait_for_usage(&storage, files_on_disk(root.path()).0).await;
 
         hook.hold();
         let reads = locations
@@ -1741,21 +1747,22 @@ mod tests {
         hook.wait(|waiting, _| waiting >= IN_FLIGHT).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         hook.wait(|waiting, _| waiting == IN_FLIGHT).await;
+        // Held writes keep their slots; at most one head access per read and
+        // one left from the first reads may be queued beside them.
+        assert!(
+            evictor_free_slots(&storage) >= EVICTOR_QUEUE_CAPACITY - IN_FLIGHT - 2 * READS,
+            "{} free slots",
+            evictor_free_slots(&storage)
+        );
         hook.release();
         for (read, location) in reads.into_iter().zip(&locations) {
             let bytes = read.await.unwrap().unwrap();
             let stored = mem.get(location).await.unwrap().bytes().await.unwrap();
             assert_eq!(bytes, stored.slice(part_size..part_size * parts));
         }
-        hook.wait(|_, finished| finished == READS * PARTS).await;
+        // Every read returned after its parts' writes ran or were skipped.
         let (on_disk, temporary) = files_on_disk(root.path());
         assert!(!temporary);
-        let part_files = walkdir::WalkDir::new(root.path())
-            .into_iter()
-            .map(Result::unwrap)
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("_part"))
-            .count();
-        assert_eq!(part_files, READS * parts, "every part write landed");
         wait_for_usage(&storage, on_disk).await;
     }
 

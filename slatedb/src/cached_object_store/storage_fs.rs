@@ -237,6 +237,44 @@ impl FsCacheEntry {
         path
     }
 
+    /// Reads and parses this entry's head file, without telling the evictor:
+    /// [`LocalCacheEntry::read_head`] counts the access. Returns the head and
+    /// the file's size.
+    async fn load_head(&self) -> object_store::Result<Option<(ObjectMeta, Attributes, usize)>> {
+        let head_path = Self::make_head_path(self.root_folder.clone(), &self.location);
+
+        // Spawn a blocking task and do synchronous I/O rather than use the tokio async apis.
+        // Under the hood, on linux systems , tokio itself spawns a blocking task for each call to
+        // drive i/o since it hasn't yet adopted the native fully async i/o api (io_uring). Each
+        // blocking task adds overhead, so its better to just batch all the calls into a single
+        // blocking task.
+        let file_cache = self.file_handle_cache.clone();
+        #[allow(clippy::disallowed_methods)]
+        tokio::task::spawn_blocking(move || {
+            let file = match file_cache.get_or_open(&head_path) {
+                Ok(Some(f)) => f,
+                Ok(None) => return Ok(None),
+                Err(err) => return Err(wrap_io_err(err)),
+            };
+
+            let metadata = file.metadata().map_err(wrap_io_err)?;
+            let head_size_bytes = metadata.len() as usize;
+
+            // Use positional read from offset 0 to read the entire file.
+            let mut buffer = vec![0u8; head_size_bytes];
+            read_exact_at_offset(&file, &mut buffer, 0).map_err(wrap_io_err)?;
+
+            let content = String::from_utf8(buffer).map_err(|e| {
+                wrap_io_err(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })?;
+
+            let head: LocalCacheHead = serde_json::from_str(&content).map_err(wrap_io_err)?;
+            Ok(Some((head.meta(), head.attributes(), head_size_bytes)))
+        })
+        .await
+        .map_err(wrap_io_err)?
+    }
+
     fn make_rand_suffix(&self) -> String {
         let mut rng = self.rand.rng();
         (0..24).map(|_| rng.sample(Alphanumeric) as char).collect()
@@ -367,8 +405,12 @@ impl LocalCacheEntry for FsCacheEntry {
     }
 
     async fn save_head(&self, head: (&ObjectMeta, &Attributes)) -> object_store::Result<()> {
-        // if the meta file exists and not corrupted, do nothing
-        match self.read_head().await {
+        // If the meta file exists and is not corrupted, do nothing. The check
+        // is not an access: the read that fetched the part being saved already
+        // counted one, and an access event here would take a second evictor
+        // queue slot per part fetch beside the part's own write, which the
+        // part fan-out does not bound.
+        match self.load_head().await {
             Ok(Some(_)) => return Ok(()),
             Ok(None) => {}
             Err(_) => {
@@ -385,52 +427,17 @@ impl LocalCacheEntry for FsCacheEntry {
     }
 
     async fn read_head(&self) -> object_store::Result<Option<(ObjectMeta, Attributes)>> {
-        let head_path = Self::make_head_path(self.root_folder.clone(), &self.location);
-
-        // Spawn a blocking task and do synchronous I/O rather than use the tokio async apis.
-        // Under the hood, on linux systems , tokio itself spawns a blocking task for each call to
-        // drive i/o since it hasn't yet adopted the native fully async i/o api (io_uring). Each
-        // blocking task adds overhead, so its better to just batch all the calls into a single
-        // blocking task.
-        let file_cache = self.file_handle_cache.clone();
-        let this_head_path = head_path.clone();
-        #[allow(clippy::disallowed_methods)]
-        let result = tokio::task::spawn_blocking(move || {
-            let file = match file_cache.get_or_open(&this_head_path) {
-                Ok(Some(f)) => f,
-                Ok(None) => return Ok(None),
-                Err(err) => return Err(wrap_io_err(err)),
-            };
-
-            let metadata = file.metadata().map_err(wrap_io_err)?;
-            let head_size_bytes = metadata.len() as usize;
-
-            // Use positional read from offset 0 to read the entire file.
-            let mut buffer = vec![0u8; head_size_bytes];
-            read_exact_at_offset(&file, &mut buffer, 0).map_err(wrap_io_err)?;
-
-            let content = String::from_utf8(buffer).map_err(|e| {
-                wrap_io_err(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            })?;
-
-            let head: LocalCacheHead = serde_json::from_str(&content).map_err(wrap_io_err)?;
-            Ok(Some((head.meta(), head.attributes(), head_size_bytes)))
-        })
-        .await
-        .map_err(wrap_io_err)??;
-
-        if let Some((meta, attributes, head_size_bytes)) = result {
-            // track the head access for evictor
-            if let Some(evictor) = &self.evictor {
-                let head_path = Self::make_head_path(self.root_folder.clone(), &self.location);
-                evictor
-                    .track_entry_accessed(head_path, EntryAccess::Read(head_size_bytes))
-                    .await;
-            }
-            Ok(Some((meta, attributes)))
-        } else {
-            Ok(None)
+        let Some((meta, attributes, head_size_bytes)) = self.load_head().await? else {
+            return Ok(None);
+        };
+        // track the head access for evictor
+        if let Some(evictor) = &self.evictor {
+            let head_path = Self::make_head_path(self.root_folder.clone(), &self.location);
+            evictor
+                .track_entry_accessed(head_path, EntryAccess::Read(head_size_bytes))
+                .await;
         }
+        Ok(Some((meta, attributes)))
     }
 
     async fn delete(&self) {
@@ -1360,6 +1367,11 @@ pub(crate) mod tests {
     }
 
     /// Bytes of every file under `root`, and whether any is a temporary one.
+    /// Free slots of `storage`'s evictor queue.
+    pub(crate) fn evictor_free_slots(storage: &FsCacheStorage) -> usize {
+        storage.evictor.tx.capacity()
+    }
+
     pub(crate) fn files_on_disk(root: &std::path::Path) -> (u64, bool) {
         WalkDir::new(root)
             .into_iter()
@@ -1566,6 +1578,50 @@ pub(crate) mod tests {
             .track_entry_accessed(std::path::PathBuf::from("overflow"), EntryAccess::Write(1))
             .await;
         assert!(!accepted);
+    }
+
+    /// Saving a head that is already cached tells the evictor nothing, so
+    /// a part fetch takes one evictor queue slot (its part write) and the
+    /// part fan-out bounds the queue; reading the head still counts an access.
+    #[tokio::test]
+    async fn test_save_head_of_a_cached_head_takes_no_evictor_queue_slot() {
+        let temp_dir = tempfile::Builder::new()
+            .prefix("objstore_cache_test_save_head_slot_")
+            .tempdir()
+            .unwrap();
+        let recorder = MetricsRecorderHelper::noop();
+        let storage = FsCacheStorage::new(
+            temp_dir.path().to_path_buf(),
+            None,
+            None,
+            Arc::new(CachedObjectStoreStats::new(&recorder)),
+            Arc::new(DefaultSystemClock::new()),
+            Arc::new(DbRand::default()),
+            1000,
+        );
+        // Started without a running receiver, so every event stays queued.
+        storage.evictor.started.store(true, Ordering::Release);
+        let location = Path::from("data/head");
+        let entry = storage.entry(&location, 1024);
+        let meta = ObjectMeta {
+            location: location.clone(),
+            last_modified: DateTime::<Utc>::from_timestamp(0, 0).unwrap(),
+            size: 4096,
+            e_tag: None,
+            version: None,
+        };
+        let attributes = Attributes::new();
+
+        entry.save_head((&meta, &attributes)).await.unwrap();
+        // The first save writes the head: one slot.
+        assert_eq!(storage.evictor.tx.capacity(), EVICTOR_QUEUE_CAPACITY - 1);
+
+        entry.save_head((&meta, &attributes)).await.unwrap();
+        assert_eq!(storage.evictor.tx.capacity(), EVICTOR_QUEUE_CAPACITY - 1);
+
+        let (read, _) = entry.read_head().await.unwrap().unwrap();
+        assert_eq!(read.size, meta.size);
+        assert_eq!(storage.evictor.tx.capacity(), EVICTOR_QUEUE_CAPACITY - 2);
     }
 
     #[tokio::test]
