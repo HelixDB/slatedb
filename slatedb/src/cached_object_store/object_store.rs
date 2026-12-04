@@ -32,6 +32,33 @@ use slatedb_common::metrics::{
     MetricLevel, MetricsRecorder, MetricsRecorderHelper, NoopMetricsRecorder,
 };
 
+/// Most parts of one ranged read fetched or read from disk at once.
+///
+/// A range spanning many uncached parts, such as a large block on a cold
+/// cache, issues one ranged GET per part; read one after another they take
+/// one request's latency each, about 50 MB/s with 4 MiB parts on S3. Reading
+/// this many at once multiplies that while holding at most this many parts
+/// beyond what the caller has consumed: 64 MiB with 4 MiB parts.
+const MAX_CONCURRENT_PART_READS: usize = 16;
+
+/// Most part reads in flight in this process beyond each ranged read's
+/// first unfinished part (see [`PART_FAN_OUT`]).
+///
+/// A part read that misses holds one slot of its cache's evictor queue
+/// while it writes the part, and a write that finds the queue full is
+/// skipped and makes the evictor rescan the whole cache. Each read keeps at
+/// most one part in flight without a permit, as a read that reads its parts
+/// one after another does, so the fan-out adds at most half the queue,
+/// however many reads run at once.
+const MAX_FAN_OUT_PART_READS: usize =
+    crate::cached_object_store::storage_fs::EVICTOR_QUEUE_CAPACITY / 2;
+
+/// Permits for the part reads ranged reads run ahead of their first
+/// unfinished part, shared by every [`CachedObjectStore`] in the process,
+/// since several may share one cache and its evictor.
+static PART_FAN_OUT: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_FAN_OUT_PART_READS);
+
 /// An [`ObjectStore`] wrapper that caches object parts on local disk.
 ///
 /// `CachedObjectStore` is deprecated. It is being replaced by the local object
@@ -80,6 +107,9 @@ pub struct CachedObjectStore {
     // Deduplicates concurrent fetches of the same part after a cache miss.
     // Keyed on (path, part_id) so multiple readers needing the same part share one fetch.
     part_flights: SingleFlight<(Path, PartID), Bytes>,
+    // Permits for part reads ahead of a ranged read's first unfinished part:
+    // [`PART_FAN_OUT`], or a test's own.
+    part_fan_out: &'static tokio::sync::Semaphore,
 }
 
 impl CachedObjectStore {
@@ -131,7 +161,18 @@ impl CachedObjectStore {
             head_flights: SingleFlight::new(),
             prefetch_flights: SingleFlight::new(),
             part_flights: SingleFlight::new(),
+            part_fan_out: &PART_FAN_OUT,
         }))
+    }
+
+    /// Gives this store, not yet shared, its own `permits` fan-out permits,
+    /// so a test counts its reads' parts without other tests' reads.
+    #[cfg(test)]
+    pub(crate) fn with_own_part_fan_out(mut this: Arc<Self>, permits: usize) -> Arc<Self> {
+        Arc::get_mut(&mut this)
+            .expect("the store is not yet shared")
+            .part_fan_out = Box::leak(Box::new(tokio::sync::Semaphore::new(permits)));
+        this
     }
 
     pub(crate) async fn start_evictor(&self) {
@@ -318,31 +359,71 @@ impl CachedObjectStore {
 
         // Read parts and concatenate them into a single stream. Some parts may not
         // be cached; read_part falls back to the object store for the missing ones.
+        //
+        // Each part's future signals `done` once it and every part before it
+        // finished. A part starts once the parts before it are done, as in a
+        // read that reads its parts one after another, or earlier holding a
+        // process-wide fan-out permit, which it releases as soon as its own
+        // read finishes. So each read has at most one part in flight without
+        // a permit, and permits are never held while waiting.
+        let fan_out = self.part_fan_out;
+        let mut previous: Option<tokio::sync::oneshot::Receiver<()>> = None;
         let futures = parts
             .into_iter()
             .map(|(part_id, range_in_part)| {
                 let this = self.clone();
                 let location = location.clone();
+                let (done, next) = tokio::sync::oneshot::channel::<()>();
+                let mut before = previous.replace(next);
                 async move {
-                    this.stats.object_store_cache_part_access.increment(1);
-                    let result = this
-                        .read_part(&location, part_id, range_in_part, force_refresh)
-                        .await;
-                    let Ok((bytes, part_source)) = result else {
-                        query_metrics::record_cache_access(QueryCacheKind::Object, false);
-                        return result.map(|(bytes, _)| bytes);
+                    // Signals the next part when this future ends, however.
+                    let _done = done;
+                    let permit = match before.as_mut() {
+                        None => None,
+                        Some(before_done) => tokio::select! {
+                            biased;
+                            _ = before_done => None,
+                            permit = fan_out.acquire() => {
+                                Some(permit.expect("the fan-out semaphore is never closed"))
+                            }
+                        },
                     };
-                    let hit = head_source == ReadResultSource::Disk
-                        && part_source == ReadResultSource::Disk;
-                    query_metrics::record_cache_access(QueryCacheKind::Object, hit);
-                    if hit {
-                        this.stats.object_store_cache_part_hits.increment(1);
+                    let ahead = permit.is_some();
+                    let result = async {
+                        this.stats.object_store_cache_part_access.increment(1);
+                        let result = this
+                            .read_part(&location, part_id, range_in_part, force_refresh)
+                            .await;
+                        let Ok((bytes, part_source)) = result else {
+                            query_metrics::record_cache_access(QueryCacheKind::Object, false);
+                            return result.map(|(bytes, _)| bytes);
+                        };
+                        let hit = head_source == ReadResultSource::Disk
+                            && part_source == ReadResultSource::Disk;
+                        query_metrics::record_cache_access(QueryCacheKind::Object, hit);
+                        if hit {
+                            this.stats.object_store_cache_part_hits.increment(1);
+                        }
+                        Ok::<Bytes, object_store::Error>(bytes)
                     }
-                    Ok::<Bytes, object_store::Error>(bytes)
+                    .await;
+                    drop(permit);
+                    // A part that ran ahead is done only once the parts
+                    // before it are; a dropped sender also means done.
+                    let (true, Some(before_done)) = (ahead, before) else {
+                        return result;
+                    };
+                    let _ = before_done.await;
+                    result
                 }
             })
             .collect::<Vec<_>>();
-        let result_stream = stream::iter(futures).then(|fut| fut).boxed();
+        // Up to MAX_CONCURRENT_PART_READS parts are read at once and yielded in
+        // order: one at a time, a large uncached range was fetched one ranged
+        // GET after another, at one request's latency per part.
+        let result_stream = stream::iter(futures)
+            .buffered(MAX_CONCURRENT_PART_READS)
+            .boxed();
 
         Ok(GetResult {
             meta,
@@ -1246,6 +1327,443 @@ mod tests {
             stats,
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_uncached_parts_of_one_range_are_fetched_concurrently_in_order() {
+        let part_size = 1024;
+        let parts = super::MAX_CONCURRENT_PART_READS * 2 + 1;
+        let payload = gen_rand_bytes(part_size * (parts + 1));
+        let location = Path::from("/data/parallel");
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        mem.put(&location, PutPayload::from_bytes(payload.clone()))
+            .await
+            .unwrap();
+        let gated = Arc::new(GatedObjectStore::new(mem));
+        let cached_store = CachedObjectStore::with_own_part_fan_out(
+            new_cached_store_with_part_size(gated.clone(), part_size),
+            super::MAX_FAN_OUT_PART_READS,
+        );
+        // Caches the head and the first part, so the rest are read part by part.
+        let first = cached_store
+            .cached_get_opts(
+                &location,
+                GetOptions {
+                    range: Some(GetRange::Bounded(0..part_size as u64)),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(first, payload.slice(0..part_size));
+
+        let before = gated.get_opts_gate.arrivals();
+        gated.get_opts_gate.close();
+        let range = part_size as u64..(part_size * (parts + 1)) as u64;
+        let read = tokio::spawn({
+            let cached_store = cached_store.clone();
+            let location = location.clone();
+            let range = range.clone();
+            async move {
+                cached_store
+                    .cached_get_opts(
+                        &location,
+                        GetOptions {
+                            range: Some(GetRange::Bounded(range)),
+                            ..Default::default()
+                        },
+                        false,
+                    )
+                    .await?
+                    .bytes()
+                    .await
+            }
+        });
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            gated
+                .get_opts_gate
+                .wait_for_arrivals(before + super::MAX_CONCURRENT_PART_READS),
+        )
+        .await
+        .expect("uncached parts are fetched concurrently");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            gated.get_opts_gate.arrivals(),
+            before + super::MAX_CONCURRENT_PART_READS,
+            "no more parts than the bound are in flight"
+        );
+        gated.get_opts_gate.release();
+        let bytes = read.await.unwrap().unwrap();
+        assert_eq!(
+            bytes,
+            payload.slice(range.start as usize..range.end as usize),
+            "parts are yielded in order"
+        );
+        assert_eq!(gated.get_opts_gate.arrivals(), before + parts);
+    }
+
+    /// A range read dropped while its concurrent part reads write their parts
+    /// to disk still has every one of those parts counted by the evictor.
+    #[tokio::test]
+    async fn a_range_read_dropped_mid_stream_counts_every_part_it_cached() {
+        use crate::cached_object_store::storage_fs::tests::{
+            files_on_disk, wait_for_usage, ReleaseOnDrop, WriteHook,
+        };
+        let part_size = 1024;
+        let parts = super::MAX_CONCURRENT_PART_READS * 2;
+        let payload = gen_rand_bytes(part_size * parts);
+        let location = Path::from("/data/dropped");
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        mem.put(&location, PutPayload::from_bytes(payload.clone()))
+            .await
+            .unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("objstore_cache_dropped_read_")
+            .tempdir()
+            .unwrap();
+        let recorder = MetricsRecorderHelper::noop();
+        let stats = Arc::new(CachedObjectStoreStats::new(&recorder));
+        let hook = Arc::new(WriteHook::default());
+        let _release = ReleaseOnDrop(Arc::clone(&hook));
+        let storage = Arc::new(
+            FsCacheStorage::new(
+                root.path().to_path_buf(),
+                None,
+                None,
+                stats.clone(),
+                Arc::new(DefaultSystemClock::new()),
+                Arc::new(DbRand::default()),
+                1000,
+            )
+            .with_write_hook(Arc::clone(&hook)),
+        );
+        let cached_store = CachedObjectStore::new(
+            mem,
+            storage.clone(),
+            part_size,
+            CachePutConfig::default(),
+            stats,
+        )
+        .unwrap();
+        cached_store.start_evictor().await;
+        wait_for_usage(&storage, 0).await;
+        // Caches the head and the first part, so the rest are read part by
+        // part, concurrently.
+        cached_store
+            .cached_get_opts(
+                &location,
+                GetOptions {
+                    range: Some(GetRange::Bounded(0..part_size as u64)),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        hook.wait(|_, finished| finished == 1).await;
+
+        hook.hold();
+        let read = tokio::spawn({
+            let cached_store = cached_store.clone();
+            let location = location.clone();
+            async move {
+                cached_store
+                    .cached_get_opts(
+                        &location,
+                        GetOptions {
+                            range: Some(GetRange::Bounded(
+                                part_size as u64..(part_size * parts) as u64,
+                            )),
+                            ..Default::default()
+                        },
+                        false,
+                    )
+                    .await?
+                    .bytes()
+                    .await
+            }
+        });
+        hook.wait(|waiting, _| waiting == super::MAX_CONCURRENT_PART_READS)
+            .await;
+        read.abort();
+        assert!(read.await.unwrap_err().is_cancelled());
+        hook.release();
+        hook.wait(|_, finished| finished == 1 + super::MAX_CONCURRENT_PART_READS)
+            .await;
+        let (on_disk, temporary) = files_on_disk(root.path());
+        assert!(!temporary);
+        assert!(
+            on_disk >= ((1 + super::MAX_CONCURRENT_PART_READS) * part_size) as u64,
+            "every part in flight landed on disk: {on_disk} bytes"
+        );
+        wait_for_usage(&storage, on_disk).await;
+    }
+
+    /// A part that ran ahead on a fan-out permit counts as done only once
+    /// every part before it is: while a read's first part is held, the
+    /// permit passes from part to part, and no later part runs without one.
+    #[tokio::test]
+    async fn a_read_runs_one_part_without_a_permit_however_others_finish() {
+        let part_size = 1024;
+        let parts = 6;
+        let payload = gen_rand_bytes(part_size * parts);
+        let location = Path::from("/data/chain");
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        mem.put(&location, PutPayload::from_bytes(payload.clone()))
+            .await
+            .unwrap();
+        let gated = Arc::new(GatedObjectStore::new(mem));
+        let cached_store = CachedObjectStore::with_own_part_fan_out(
+            new_cached_store_with_part_size(gated.clone(), part_size),
+            1,
+        );
+        let range = |range: std::ops::Range<usize>| GetOptions {
+            range: Some(GetRange::Bounded(range.start as u64..range.end as u64)),
+            ..Default::default()
+        };
+        // Caches the head and the first part, so the rest are read part by part.
+        cached_store
+            .cached_get_opts(&location, range(0..part_size), false)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        for part in 1..parts {
+            gated.hold_range((part * part_size) as u64);
+        }
+        let before = gated.get_opts_gate.arrivals();
+        let read = tokio::spawn({
+            let cached_store = cached_store.clone();
+            let location = location.clone();
+            async move {
+                cached_store
+                    .cached_get_opts(&location, range(part_size..part_size * parts), false)
+                    .await?
+                    .bytes()
+                    .await
+            }
+        });
+        let settled = |expected: usize| {
+            let gated = gated.clone();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    gated.get_opts_gate.wait_for_arrivals(before + expected),
+                )
+                .await
+                .expect("the parts are fetched");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(gated.get_opts_gate.arrivals(), before + expected);
+            }
+        };
+        // The first part, and the second on the one permit.
+        settled(2).await;
+        // The second finishes; its permit passes to the third, while the
+        // first part still holds the read's only permit-free slot.
+        gated.release_range((2 * part_size) as u64);
+        settled(3).await;
+        for part in 1..parts {
+            gated.release_range((part * part_size) as u64);
+        }
+        assert_eq!(
+            read.await.unwrap().unwrap(),
+            payload.slice(part_size..part_size * parts)
+        );
+    }
+
+    /// With no fan-out permit free, a read still reads every part, one after
+    /// another: each starts once the part before it is done.
+    #[tokio::test]
+    async fn a_read_without_permits_reads_its_parts_one_after_another() {
+        let part_size = 1024;
+        let parts = 5;
+        let payload = gen_rand_bytes(part_size * parts);
+        let location = Path::from("/data/sequential");
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        mem.put(&location, PutPayload::from_bytes(payload.clone()))
+            .await
+            .unwrap();
+        let gated = Arc::new(GatedObjectStore::new(mem));
+        let cached_store = CachedObjectStore::with_own_part_fan_out(
+            new_cached_store_with_part_size(gated.clone(), part_size),
+            0,
+        );
+        let range = |range: std::ops::Range<usize>| GetOptions {
+            range: Some(GetRange::Bounded(range.start as u64..range.end as u64)),
+            ..Default::default()
+        };
+        cached_store
+            .cached_get_opts(&location, range(0..part_size), false)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        for part in 1..parts {
+            gated.hold_range((part * part_size) as u64);
+        }
+        let before = gated.get_opts_gate.arrivals();
+        let read = tokio::spawn({
+            let cached_store = cached_store.clone();
+            let location = location.clone();
+            async move {
+                cached_store
+                    .cached_get_opts(&location, range(part_size..part_size * parts), false)
+                    .await?
+                    .bytes()
+                    .await
+            }
+        });
+        for part in 1..parts {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                gated.get_opts_gate.wait_for_arrivals(before + part),
+            )
+            .await
+            .expect("the next part starts once the one before it is done");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                gated.get_opts_gate.arrivals(),
+                before + part,
+                "one at a time"
+            );
+            gated.release_range((part * part_size) as u64);
+        }
+        assert_eq!(
+            read.await.unwrap().unwrap(),
+            payload.slice(part_size..part_size * parts)
+        );
+    }
+
+    /// Concurrent ranged reads over uncached parts hold no more part writes
+    /// than one each plus the process-wide fan-out, which is half the queue,
+    /// and each part fetch takes one evictor queue slot: with every write held
+    /// and an evictor that drains nothing, the queue keeps free slots. Once the
+    /// writes run, an evictor that lags behind a burst of finished writes can
+    /// still fill the queue and skip a write, so the test asserts only that the
+    /// reads are right and the evictor counts what is on disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_ranged_reads_hold_at_most_their_fan_out_of_evictor_slots() {
+        use crate::cached_object_store::storage_fs::tests::{
+            evictor_free_slots, files_on_disk, wait_for_usage, ReleaseOnDrop, WriteHook,
+        };
+        use crate::cached_object_store::storage_fs::EVICTOR_QUEUE_CAPACITY;
+        const READS: usize = 8;
+        const IN_FLIGHT: usize = READS + super::MAX_FAN_OUT_PART_READS;
+        const PARTS: usize = super::MAX_CONCURRENT_PART_READS + 4;
+        // Unbounded, the reads would hold more writes than the queue has slots.
+        const _: () = assert!(READS * super::MAX_CONCURRENT_PART_READS > EVICTOR_QUEUE_CAPACITY);
+        const _: () = assert!(IN_FLIGHT < EVICTOR_QUEUE_CAPACITY);
+        let part_size = 1024;
+        let parts = PARTS;
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        let locations = (0..READS)
+            .map(|read| Path::from(format!("/data/concurrent-{read}")))
+            .collect::<Vec<_>>();
+        for location in &locations {
+            mem.put(
+                location,
+                PutPayload::from_bytes(gen_rand_bytes(part_size * parts)),
+            )
+            .await
+            .unwrap();
+        }
+        let root = tempfile::Builder::new()
+            .prefix("objstore_cache_concurrent_reads_")
+            .tempdir()
+            .unwrap();
+        let recorder = MetricsRecorderHelper::noop();
+        let stats = Arc::new(CachedObjectStoreStats::new(&recorder));
+        let hook = Arc::new(WriteHook::default());
+        let _release = ReleaseOnDrop(Arc::clone(&hook));
+        let storage = Arc::new(
+            FsCacheStorage::new(
+                root.path().to_path_buf(),
+                None,
+                None,
+                stats.clone(),
+                Arc::new(DefaultSystemClock::new()),
+                Arc::new(DbRand::default()),
+                1000,
+            )
+            .with_write_hook(Arc::clone(&hook)),
+        );
+        let cached_store = CachedObjectStore::with_own_part_fan_out(
+            CachedObjectStore::new(
+                mem.clone(),
+                storage.clone(),
+                part_size,
+                CachePutConfig::default(),
+                stats,
+            )
+            .unwrap(),
+            super::MAX_FAN_OUT_PART_READS,
+        );
+        cached_store.start_evictor().await;
+        wait_for_usage(&storage, 0).await;
+        let range = |range: std::ops::Range<usize>| GetOptions {
+            range: Some(GetRange::Bounded(range.start as u64..range.end as u64)),
+            ..Default::default()
+        };
+        // Caches each head and first part, so the rest are read part by part.
+        for location in &locations {
+            cached_store
+                .cached_get_opts(location, range(0..part_size), false)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+        }
+        hook.wait(|_, finished| finished == READS).await;
+        // The evictor has counted every write so far: the queue is empty but
+        // for access events.
+        wait_for_usage(&storage, files_on_disk(root.path()).0).await;
+
+        hook.hold();
+        let reads = locations
+            .iter()
+            .map(|location| {
+                let cached_store = cached_store.clone();
+                let location = location.clone();
+                tokio::spawn(async move {
+                    cached_store
+                        .cached_get_opts(&location, range(part_size..part_size * parts), false)
+                        .await?
+                        .bytes()
+                        .await
+                })
+            })
+            .collect::<Vec<_>>();
+        hook.wait(|waiting, _| waiting >= IN_FLIGHT).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        hook.wait(|waiting, _| waiting == IN_FLIGHT).await;
+        // Held writes keep their slots; at most one head access per read and
+        // one left from the first reads may be queued beside them.
+        assert!(
+            evictor_free_slots(&storage) >= EVICTOR_QUEUE_CAPACITY - IN_FLIGHT - 2 * READS,
+            "{} free slots",
+            evictor_free_slots(&storage)
+        );
+        hook.release();
+        for (read, location) in reads.into_iter().zip(&locations) {
+            let bytes = read.await.unwrap().unwrap();
+            let stored = mem.get(location).await.unwrap().bytes().await.unwrap();
+            assert_eq!(bytes, stored.slice(part_size..part_size * parts));
+        }
+        // Every read returned after its parts' writes ran or were skipped.
+        let (on_disk, temporary) = files_on_disk(root.path());
+        assert!(!temporary);
+        wait_for_usage(&storage, on_disk).await;
     }
 
     #[tokio::test]
