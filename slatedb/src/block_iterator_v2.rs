@@ -60,6 +60,14 @@ impl<B: BlockLike> BlockIteratorV2<B> {
         }
     }
 
+    /// The number of restart regions, each of up to 16 rows by default.
+    pub(crate) fn restart_count(&self) -> usize {
+        match &self.inner {
+            BlockIteratorInner::Ascending(state) => state.block.offsets().len(),
+            BlockIteratorInner::Descending(state) => state.ascending.block.offsets().len(),
+        }
+    }
+
     fn decode_first_key_at_restart(block: &B, restart_idx: usize) -> Result<Bytes, SlateDBError> {
         let Some(&restart_offset) = block.offsets().get(restart_idx) else {
             return Err(corrupt_block("V2 restart index is out of range"));

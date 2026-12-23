@@ -22,6 +22,7 @@ use crate::{error::SlateDBError, DbIterator};
 
 use bytes::Bytes;
 use smallvec::{smallvec, SmallVec};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tracing::Instrument;
@@ -769,7 +770,7 @@ impl Reader {
                 Some(sst_level),
             )
             .await?;
-        let block_to_key_indices = {
+        let mut block_to_key_indices = {
             let index_ref = index.borrow();
             let mut block_to_key_indices = BTreeMap::<usize, Vec<usize>>::new();
             for &key_idx in &candidate_key_indices {
@@ -837,7 +838,7 @@ impl Reader {
 
             for (offset, block) in blocks.into_iter().enumerate() {
                 let block_idx = block_range.start + offset;
-                let Some(key_idxs) = block_to_key_indices.get(&block_idx) else {
+                let Some(key_idxs) = block_to_key_indices.get_mut(&block_idx) else {
                     continue;
                 };
 
@@ -872,11 +873,14 @@ impl Reader {
         Ok(())
     }
 
+    /// Finds each key's newest visible row in one block. Sorts `key_indices` by
+    /// key. Seeks to each key, unless so many are wanted that one pass over the
+    /// block is cheaper.
     async fn resolve_rows_from_block_for_keys(
         &self,
         block: Arc<Block>,
         sst_version: u16,
-        key_indices: &[usize],
+        key_indices: &mut [usize],
         unique_keys: &[Bytes],
         max_seq: Option<u64>,
         merge_operator_enabled: bool,
@@ -885,30 +889,53 @@ impl Reader {
         fallback_to_point_get: &mut [bool],
         found_in_sst: &mut HashSet<usize>,
     ) -> Result<(), SlateDBError> {
-        let key_lookup = key_indices
-            .iter()
-            .copied()
-            .map(|key_idx| (unique_keys[key_idx].clone(), key_idx))
-            .collect::<HashMap<_, _>>();
-
+        key_indices.sort_unstable_by(|a, b| unique_keys[*a].cmp(&unique_keys[*b]));
         let mut iter = DataBlockIterator::new(block, sst_version, IterationOrder::Ascending)?;
-        while let Some(row) = iter.next().await? {
-            let Some(&key_idx) = key_lookup.get(&row.key) else {
-                continue;
-            };
-            if found_in_sst.contains(&key_idx) || !Self::row_visible(&row, max_seq) {
+        let seek = iter.seeks_beat_scan(key_indices.len());
+        // The row that ended the search for one key can hold the next key.
+        let mut unread = None;
+
+        for &key_idx in key_indices.iter() {
+            // An earlier block already gave this key its newest visible version.
+            if found_in_sst.contains(&key_idx) {
                 continue;
             }
+            let key = &unique_keys[key_idx];
+            if seek {
+                iter.seek(key).await?;
+                unread = None;
+            }
 
-            found_in_sst.insert(key_idx);
-            Self::apply_source_row_result(
-                key_idx,
-                row,
-                merge_operator_enabled,
-                resolved,
-                values,
-                fallback_to_point_get,
-            )?;
+            loop {
+                let row = match unread.take() {
+                    Some(row) => row,
+                    None => match iter.next().await? {
+                        Some(row) => row,
+                        None => break,
+                    },
+                };
+                match row.key.cmp(key) {
+                    Ordering::Less => {}
+                    // Versions of a key are stored newest first.
+                    Ordering::Equal if Self::row_visible(&row, max_seq) => {
+                        found_in_sst.insert(key_idx);
+                        Self::apply_source_row_result(
+                            key_idx,
+                            row,
+                            merge_operator_enabled,
+                            resolved,
+                            values,
+                            fallback_to_point_get,
+                        )?;
+                        break;
+                    }
+                    Ordering::Equal => {}
+                    Ordering::Greater => {
+                        unread = Some(row);
+                        break;
+                    }
+                }
+            }
         }
 
         Ok(())
@@ -1196,8 +1223,10 @@ mod tests {
     use crate::format::sst::SsTableFormat;
     use crate::manifest::SsTableView;
     use crate::oracle::DbReaderOracle;
+    use crate::sst_builder::BlockFormat;
     use crate::tablestore::{TableStore, TableStoreKind};
     use object_store::{memory::InMemory, path::Path, ObjectStore};
+    use proptest::prelude::{any, prop, prop_oneof, proptest, Just, ProptestConfig, Strategy};
     use slatedb_common::metrics::{
         lookup_metric_with_labels, DefaultMetricsRecorder, MetricLevel, MetricsRecorder,
         MetricsRecorderHelper,
@@ -1242,9 +1271,13 @@ mod tests {
         }
 
         async fn with_object_store(object_store: Arc<dyn ObjectStore>) -> Self {
+            Self::with_format(object_store, SsTableFormat::default())
+        }
+
+        fn with_format(object_store: Arc<dyn ObjectStore>, format: SsTableFormat) -> Self {
             let table_store = Arc::new(TableStore::new(
                 object_store,
-                SsTableFormat::default(),
+                format,
                 Path::from("/test"),
                 None,
                 TableStoreKind::Main,
@@ -1905,6 +1938,286 @@ mod tests {
             Err(SlateDBError::MergeOperatorMissing)
         ));
         Ok(())
+    }
+
+    /// An empty state whose blocks hold about `block_size` bytes. There are no
+    /// filters, so missing keys are looked up in the blocks too.
+    fn unfiltered_state(block_format: BlockFormat, block_size: usize) -> TestDbState {
+        TestDbState::with_format(
+            Arc::new(InMemory::new()),
+            SsTableFormat {
+                block_size,
+                block_format: Some(block_format),
+                filter_policies: Vec::new(),
+                ..SsTableFormat::default()
+            },
+        )
+    }
+
+    /// Reads `keys` in one batch and checks every result against a point get
+    /// and against `rows`, which are newest first for each key. Reading `rows`
+    /// directly catches a broken block seek, which point gets use as well.
+    async fn assert_multi_get_reads(
+        state: &TestDbState,
+        rows: &[RowEntry],
+        keys: &[Bytes],
+        max_seq: Option<u64>,
+    ) {
+        let reader = build_reader(state, DbStats::new(&MetricsRecorderHelper::noop()), true).await;
+        let options = ReadOptions::default();
+        let batch = reader
+            .multi_get_key_value_with_options(keys, &options, state, max_seq)
+            .await
+            .unwrap();
+        assert_eq!(batch.len(), keys.len());
+        for (key, actual) in keys.iter().zip(batch) {
+            let mut operands = Vec::new();
+            let mut base = None;
+            for row in rows
+                .iter()
+                .filter(|row| row.key == key && max_seq.is_none_or(|max_seq| row.seq <= max_seq))
+            {
+                match &row.value {
+                    ValueDeletable::Merge(operand) => operands.push(operand.clone()),
+                    ValueDeletable::Value(value) => {
+                        base = Some(value.clone());
+                        break;
+                    }
+                    ValueDeletable::Tombstone => break,
+                }
+            }
+            let expected = (base.is_some() || !operands.is_empty()).then(|| {
+                let oldest_first = base.into_iter().chain(operands.into_iter().rev());
+                Bytes::from(oldest_first.collect::<Vec<_>>().concat())
+            });
+            assert_eq!(
+                actual.as_ref().map(|kv| kv.value.clone()),
+                expected,
+                "key={key:?}, max_seq={max_seq:?}, batch of {}",
+                keys.len()
+            );
+            let point = reader
+                .get_key_value_with_options(key, &options, state, None, max_seq)
+                .await
+                .unwrap();
+            assert_eq!(actual, point, "key={key:?}, max_seq={max_seq:?}");
+        }
+    }
+
+    /// `count` versions of `key`, newest first, ending at sequence number 1.
+    fn versions(key: &[u8], count: u64) -> Vec<RowEntry> {
+        (1..=count)
+            .rev()
+            .map(|seq| RowEntry::new_value(key, format!("v{seq}").as_bytes(), seq))
+            .collect()
+    }
+
+    /// Each case holds the rows of one SST. The batches ask for one key, for
+    /// few enough keys to seek, and for so many that the block is scanned.
+    #[rstest]
+    #[case::shared_prefixes_past_many_restarts(
+        4096,
+        (0..150u32)
+            .map(|id| {
+                let key = [b"tenant/vectors/".as_slice(), &id.to_be_bytes()].concat();
+                RowEntry::new_value(&key, format!("{id}").as_bytes(), 1)
+            })
+            .collect(),
+    )]
+    #[case::keys_that_are_prefixes_of_each_other(
+        4096,
+        (1..=80usize)
+            .map(|len| RowEntry::new_value(&vec![b'k'; len], format!("{len}").as_bytes(), 1))
+            .collect(),
+    )]
+    #[case::versions_past_a_restart(
+        4096,
+        [versions(b"a", 1), versions(b"b", 50), versions(b"c", 20)].concat(),
+    )]
+    #[case::versions_across_blocks(
+        128,
+        [versions(b"a", 1), versions(b"b", 50), versions(b"c", 1)].concat(),
+    )]
+    #[case::one_row_per_block(
+        1,
+        (0..20u8).flat_map(|id| versions(&[b'k', id], 1 + u64::from(id % 3))).collect(),
+    )]
+    #[case::large_rows(
+        4096,
+        (0..12u8).map(|id| RowEntry::new_value(&[b'k', id], &[id; 6000], 1)).collect(),
+    )]
+    #[case::tombstones(
+        4096,
+        (0..60u8)
+            .flat_map(|id| {
+                let key = [b'k', id];
+                let mut rows = versions(&key, 5);
+                rows[usize::from(id % 5)] = RowEntry::new_tombstone(&key, 5 - u64::from(id % 5));
+                rows
+            })
+            .collect(),
+    )]
+    #[case::merge_operands(
+        4096,
+        (0..60u8)
+            .flat_map(|id| {
+                let key = [b'k', id];
+                let mut rows = versions(&key, 5);
+                for row in rows.iter_mut().take(usize::from(id % 6)) {
+                    *row = RowEntry::new_merge(&key, format!("+{}", row.seq).as_bytes(), row.seq);
+                }
+                rows
+            })
+            .collect(),
+    )]
+    #[case::expired_rows(
+        4096,
+        (0..60u8)
+            .flat_map(|id| versions(&[b'k', id], 2))
+            .map(|row| {
+                // Reads run at time zero.
+                let expire_ts = if row.seq == 2 { -1 } else { 1 };
+                row.with_expire_ts(expire_ts)
+            })
+            .collect(),
+    )]
+    #[tokio::test]
+    async fn multi_get_finds_keys_inside_blocks(
+        #[case] block_size: usize,
+        #[case] rows: Vec<RowEntry>,
+        #[values(BlockFormat::V1, BlockFormat::V2)] block_format: BlockFormat,
+    ) {
+        let mut state = unfiltered_state(block_format, block_size);
+        state.add_to_l0(rows.clone()).await.unwrap();
+
+        // Every stored key, with a missing key before the first, after the
+        // last, and between each pair.
+        let mut keys = vec![Bytes::from_static(b"\0")];
+        for row in &rows {
+            if keys.last() != Some(&row.key) {
+                let next_key = [row.key.as_ref(), b"\0"].concat();
+                keys.extend([row.key.clone(), Bytes::from(next_key)]);
+            }
+        }
+        // Neither sorted nor unique.
+        let mut unsorted = keys.iter().rev().cloned().collect::<Vec<_>>();
+        unsorted.extend(keys.iter().step_by(3).cloned());
+
+        let newest = rows.iter().map(|row| row.seq).max().unwrap();
+        for max_seq in [None, Some(0), Some(1), Some(newest / 2), Some(newest - 1)] {
+            for key in &keys {
+                assert_multi_get_reads(&state, &rows, std::slice::from_ref(key), max_seq).await;
+            }
+            for batch in unsorted.chunks(4) {
+                assert_multi_get_reads(&state, &rows, batch, max_seq).await;
+            }
+            assert_multi_get_reads(&state, &rows, &unsorted, max_seq).await;
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn multi_get_inside_a_block_requires_operator_only_for_visible_merges(
+        #[values(BlockFormat::V1, BlockFormat::V2)] block_format: BlockFormat,
+        #[values(1, 100)] batch: usize,
+    ) {
+        let mut state = unfiltered_state(block_format, 4096);
+        let rows = (0..100u8)
+            .flat_map(|id| {
+                [
+                    RowEntry::new_merge(&[b'k', id], b"+", 2),
+                    RowEntry::new_value(&[b'k', id], b"old", 1),
+                ]
+            })
+            .collect::<Vec<_>>();
+        state.add_to_l0(rows).await.unwrap();
+        let reader =
+            build_reader(&state, DbStats::new(&MetricsRecorderHelper::noop()), false).await;
+        let keys = (0..100u8)
+            .rev()
+            .take(batch)
+            .map(|id| Bytes::copy_from_slice(&[b'k', id]))
+            .collect::<Vec<_>>();
+        let options = ReadOptions::default();
+
+        let old = reader
+            .multi_get_key_value_with_options(&keys, &options, &state, Some(1))
+            .await
+            .unwrap();
+        assert!(old.iter().flatten().all(|kv| kv.value.as_ref() == b"old"));
+        assert_eq!(old.iter().flatten().count(), batch);
+        assert!(matches!(
+            reader
+                .multi_get_key_value_with_options(&keys, &options, &state, None)
+                .await,
+            Err(SlateDBError::MergeOperatorMissing)
+        ));
+    }
+
+    /// Few distinct keys with long shared prefixes, so rows and requests meet.
+    fn crowded_key() -> impl Strategy<Value = Bytes> {
+        "tenant/[abc]{1,4}".prop_map(Bytes::from)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Random rows in an L0 SST over a run of two SSTs, whose shared
+        /// boundary key can have versions in both.
+        #[test]
+        fn prop_multi_get_matches_point_gets(
+            rows in prop::collection::btree_map(
+                (crowded_key(), (1..30u64).prop_map(std::cmp::Reverse)),
+                (
+                    prop_oneof![
+                        4 => prop::collection::vec(any::<u8>(), 0..40)
+                            .prop_map(|value| ValueDeletable::Value(value.into())),
+                        1 => prop::collection::vec(any::<u8>(), 300..2000)
+                            .prop_map(|value| ValueDeletable::Value(value.into())),
+                        1 => prop::collection::vec(any::<u8>(), 0..4)
+                            .prop_map(|operand| ValueDeletable::Merge(operand.into())),
+                        1 => Just(ValueDeletable::Tombstone),
+                    ],
+                    prop::option::of(-5..5i64),
+                ),
+                1..300,
+            ),
+            keys in prop::collection::vec(crowded_key(), 1..150),
+            max_seq in prop::option::of(0..31u64),
+            newest_in_run in 0..30u64,
+            run_split in any::<prop::sample::Index>(),
+            block_size in prop::sample::select(vec![64usize, 256, 1024, 4096]),
+            block_format in prop::sample::select(vec![BlockFormat::V1, BlockFormat::V2]),
+        ) {
+            let rows = rows
+                .into_iter()
+                .map(|((key, seq), (value, expire_ts))| {
+                    RowEntry::new(key, value, seq.0, None, expire_ts)
+                })
+                .collect::<Vec<_>>();
+            tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+                let mut state = unfiltered_state(block_format, block_size);
+                let (run, l0) = rows
+                    .iter()
+                    .cloned()
+                    .partition::<Vec<_>, _>(|row| row.seq <= newest_in_run);
+                state.add_to_l0(l0).await.unwrap();
+                let (first, second) = run.split_at(run_split.index(run.len() + 1));
+                let mut views = Vec::new();
+                for sst_rows in [first, second] {
+                    if !sst_rows.is_empty() {
+                        let sst = state.build_sst(sst_rows.to_vec()).await.unwrap();
+                        views.push(SsTableView::identity(sst));
+                    }
+                }
+                if !views.is_empty() {
+                    Arc::make_mut(&mut state.core.tree)
+                        .compacted
+                        .push(SortedRun::new(0, views));
+                }
+                assert_multi_get_reads(&state, &rows, &keys, max_seq).await;
+            });
+        }
     }
 
     #[rstest]
