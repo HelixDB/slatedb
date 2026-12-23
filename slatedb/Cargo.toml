@@ -186,6 +186,11 @@ harness = false
 required-features = ["foyer"]
 
 [[bench]]
+name = "multi_get_bench"
+harness = false
+required-features = ["foyer"]
+
+[[bench]]
 name = "sst_block_fetch_bench"
 harness = false
 required-features = ["foyer"]
