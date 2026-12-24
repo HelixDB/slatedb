@@ -83,11 +83,21 @@ impl<B: BlockLike> DataBlockIterator<B> {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn seek(&mut self, next_key: &[u8]) -> Result<(), SlateDBError> {
         match self {
             Self::V1(iter) => iter.seek(next_key).await,
             Self::V2(iter) => iter.seek(next_key).await,
+        }
+    }
+
+    /// Whether seeking to each of `keys` keys costs less than reading the block
+    /// once from start to end. The rule fits measured costs for 8 to 6,000 byte
+    /// values in 4 KiB and 64 KiB blocks: a V2 seek reads about one restart
+    /// region, and a V1 seek costs about as much as reading five rows.
+    pub(crate) fn seeks_beat_scan(&self, keys: usize) -> bool {
+        match self {
+            Self::V1(iter) => keys.saturating_mul(5) < iter.block.offsets().len(),
+            Self::V2(iter) => keys < iter.restart_count(),
         }
     }
 
@@ -330,17 +340,48 @@ fn corrupt_block(reason: &'static str) -> SlateDBError {
 
 #[cfg(test)]
 mod tests {
-    use crate::block_iterator::BlockIterator;
+    use crate::block_iterator::{BlockIterator, DataBlockIterator};
     use crate::bytes_range::BytesRange;
-    use crate::format::sst::BlockBuilder;
-    use crate::iter::IterationOrder::Descending;
+    use crate::format::sst::{BlockBuilder, SST_FORMAT_VERSION, SST_FORMAT_VERSION_V2};
+    use crate::iter::IterationOrder::{Ascending, Descending};
     use crate::iter::RowEntryIterator;
     use crate::proptest_util::{arbitrary, sample};
     use crate::test_utils::{assert_iterator, assert_next};
     use crate::types::{KeyValue, RowEntry};
     use crate::{proptest_util, test_utils};
+    use rstest::rstest;
     use std::sync::Arc;
     use tokio::runtime::Runtime;
+
+    /// `seeks` is the most keys worth seeking to in a block of `rows` rows.
+    #[rstest]
+    #[case::v1_one_row(SST_FORMAT_VERSION, 1, 0)]
+    #[case::v1_few_rows(SST_FORMAT_VERSION, 9, 1)]
+    #[case::v1_many_rows(SST_FORMAT_VERSION, 100, 19)]
+    #[case::v2_one_row(SST_FORMAT_VERSION_V2, 1, 0)]
+    #[case::v2_one_restart(SST_FORMAT_VERSION_V2, 16, 0)]
+    #[case::v2_two_restarts(SST_FORMAT_VERSION_V2, 17, 1)]
+    #[case::v2_many_restarts(SST_FORMAT_VERSION_V2, 100, 6)]
+    fn should_seek_until_a_scan_is_cheaper(
+        #[case] version: u16,
+        #[case] rows: u32,
+        #[case] seeks: usize,
+    ) {
+        let mut builder = match version {
+            SST_FORMAT_VERSION => BlockBuilder::new_v1(65_536),
+            _ => BlockBuilder::new_v2(65_536),
+        };
+        for row in 0..rows {
+            assert!(builder.add_value(&row.to_be_bytes(), b"value", None, None));
+        }
+        let block = Arc::new(builder.build().unwrap());
+
+        for order in [Ascending, Descending] {
+            let iter = DataBlockIterator::new(block.clone(), version, order).unwrap();
+            assert!((1..=seeks).all(|keys| iter.seeks_beat_scan(keys)));
+            assert!((seeks + 1..200).all(|keys| !iter.seeks_beat_scan(keys)));
+        }
+    }
 
     #[tokio::test]
     async fn test_iterator() {
